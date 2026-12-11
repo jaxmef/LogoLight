@@ -76,12 +76,33 @@ struct MenuContent: View {
             }
 
             Divider()
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Keep mode with lid closed")
+                    Text("Applies while your Mac is awake in clamshell mode.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityHidden(true)
+
+                Spacer(minLength: 0)
+                Toggle("Keep mode with lid closed", isOn: $model.useModeWithLidClosed)
+                    .labelsHidden()
+                    .accessibilityHint("Applies while your Mac is awake in clamshell mode.")
+                    .fixedSize()
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(!model.isSupported)
+
+            Divider()
             Button("Quit LogoLight (logo returns to Default)") { NSApp.terminate(nil) }
                 .buttonStyle(.plain)
         }
+        .frame(width: 292, alignment: .leading)
         .padding(14)
-        .frame(width: 300)
-        .fixedSize(horizontal: false, vertical: true)   // keeps the popover from re-measuring to a different height
+        .fixedSize()
         .onAppear { model.refreshStatus() }
     }
 }

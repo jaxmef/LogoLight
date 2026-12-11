@@ -24,8 +24,7 @@
 - **Music**: pulses with whatever your Mac plays. The slider sets the peak.
 - **Off**: the logo stays dark.
 
-LogoLight only controls the logo while it's running. Quitting hands it back to macOS. In Custom and Music, the logo
-turns off when you close the lid or the Mac sleeps.
+Enable **Keep mode with lid closed** to use the selected mode in clamshell mode. Quitting hands the logo back to macOS.
 
 ## Requirements
 

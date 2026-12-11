@@ -11,7 +11,6 @@ final class AppModel: ObservableObject {
         case system, custom, music, off
         var id: String { rawValue }
         var title: String { ["system": "Default", "custom": "Custom", "music": "Music", "off": "Off"][rawValue]! }
-        /// LogoLight drives the light itself, so it must also turn it off for lid close and sleep.
         var drivesPWM: Bool { self == .custom || self == .music }
     }
 
@@ -27,6 +26,13 @@ final class AppModel: ObservableObject {
             follower?.peakPercent = percent
         }
     }
+    @Published var useModeWithLidClosed: Bool {
+        didSet {
+            guard useModeWithLidClosed != oldValue else { return }
+            defaults.set(useModeWithLidClosed, forKey: "useModeWithLidClosed")
+            reassert()
+        }
+    }
     @Published private(set) var lastError: String?
     private(set) var isSupported = true
 
@@ -36,6 +42,7 @@ final class AppModel: ObservableObject {
     private var follower: MusicFollower?
     private var timer: Timer?
     private var screensAsleep = false
+    private var systemAsleep = false
     private let defaults = UserDefaults.standard
     /// LOGOLIGHT_TEST_BEAT=1: Music follows a synthetic beat, for testing without audio permission.
     private let testBeat = ProcessInfo.processInfo.environment["LOGOLIGHT_TEST_BEAT"] == "1"
@@ -43,6 +50,7 @@ final class AppModel: ObservableObject {
     private init() {
         choice = Choice(rawValue: defaults.string(forKey: "choice") ?? "") ?? .system
         percent = min(max(defaults.object(forKey: "percent") as? Double ?? 50, 0), 100)
+        useModeWithLidClosed = defaults.bool(forKey: "useModeWithLidClosed")
         do {
             logo = try LogoController()
         } catch {
@@ -62,25 +70,30 @@ final class AppModel: ObservableObject {
         defaults.set(percent, forKey: "percent")
     }
 
-    func apply() {
+    private func allowsLightOutput(lidClosed: Bool) -> Bool {
+        guard !systemAsleep else { return false }
+        return lidClosed ? useModeWithLidClosed : !screensAsleep
+    }
+
+    private func apply(lidClosed: Bool = LogoController.isLidClosed() == true) {
         guard let logo else { return }
         if choice != .music { stopMusic() }
+        defer { refreshStatus() }
+        if choice.drivesPWM && !allowsLightOutput(lidClosed: lidClosed) {
+            pauseOutput()
+            return
+        }
         do {
             switch choice {
             case .system: try logo.setDefault()
             case .off: try logo.setOff()
-            case .custom:
-                if !screensAsleep && LogoController.isLidClosed() != true {
-                    try logo.setBrightness(percent: percent)
-                }
-            case .music:
-                if !screensAsleep && LogoController.isLidClosed() != true { try startMusic() }
+            case .custom: try logo.setBrightness(percent: percent)
+            case .music: try startMusic()
             }
             lastError = nil
         } catch {
             report(error, choice == .music ? Self.musicFailed : Self.changeFailed)
         }
-        refreshStatus()
     }
 
     private static let changeFailed = "Couldn't change the logo. Try Default, or quit and reopen LogoLight."
@@ -109,17 +122,25 @@ final class AppModel: ObservableObject {
         Self.log.notice("music stopped")
     }
 
-    private func reassert() {
+    private func reassert(lidClosed: Bool = LogoController.isLidClosed() == true) {
         defer { refreshStatus() }
-        guard let logo, !screensAsleep, !outputPaused, LogoController.isLidClosed() != true else { return }
+        guard let logo, !systemAsleep else { return }
+        if choice.drivesPWM && !allowsLightOutput(lidClosed: lidClosed) {
+            pauseOutput()
+            return
+        }
         switch choice {
-        case .custom where !logo.isShowing(percent: percent): apply()
-        case .off where logo.mode == .system: apply()
+        case .system where lidClosed && useModeWithLidClosed && logo.mode != .system:
+            apply(lidClosed: lidClosed)
+        case .custom:
+            if !logo.isShowing(percent: percent) { apply(lidClosed: lidClosed) }
+        case .off where (lidClosed ? useModeWithLidClosed : !screensAsleep) && logo.mode != .off:
+            apply(lidClosed: lidClosed)
         case .music:
-            if follower == nil { apply() }
-            // macOS took the logo back, or an earlier resume failed.
-            else if follower?.isPaused == true || logo.mode != .custom {
-                follower?.setPaused(false)
+            if let follower {
+                if follower.isPaused || logo.mode != .custom { follower.setPaused(false) }
+            } else {
+                apply(lidClosed: lidClosed)
             }
         default: break
         }
@@ -147,26 +168,20 @@ final class AppModel: ObservableObject {
     private var powerNotifier: io_object_t = 0
     private var clamshellNotifyPort: IONotificationPortRef?
     private var clamshellNotifier: io_object_t = 0
-    private var outputPaused = false
     private static let log = Logger(subsystem: "io.github.jaxmef.LogoLight", category: "control")
 
-    private func pauseOutput(_ why: String) {
-        guard choice.drivesPWM, let logo, !outputPaused else { return }
-        outputPaused = true
-        follower?.setPaused(true)
+    private func pauseOutput() {
+        guard choice.drivesPWM, let logo else { return }
+        if let follower, !follower.isPaused { follower.setPaused(true) }
+        guard logo.mode != .off else { return }
         do { try logo.setOff() } catch {
-            Self.log.error("turning the logo off (\(why, privacy: .public)) failed: \(String(describing: error), privacy: .public)")
+            Self.log.error("turning the logo off failed: \(String(describing: error), privacy: .public)")
         }
-        Self.log.notice("paused (\(why, privacy: .public))")
     }
 
-    private func resumeOutput(_ why: String, after delay: Double) {
+    private func reassertAfter(_ delay: Double) {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else { return }
-            guard !self.screensAsleep, LogoController.isLidClosed() != true else { return }
-            self.outputPaused = false
-            Self.log.notice("resume (\(why, privacy: .public))")
-            if self.choice == .music, let f = self.follower { f.setPaused(false) } else { self.reassert() }
+            self?.reassert()
         }
     }
 
@@ -179,10 +194,12 @@ final class AppModel: ObservableObject {
             case AppModel.kIOMessageCanSystemSleep:
                 IOAllowPowerChange(model.rootPort, Int(bitPattern: messageArgument))
             case AppModel.kIOMessageSystemWillSleep:
-                model.pauseOutput("system will sleep")
+                model.systemAsleep = true
+                model.pauseOutput()
                 IOAllowPowerChange(model.rootPort, Int(bitPattern: messageArgument))
             case AppModel.kIOMessageSystemHasPoweredOn:
-                model.resumeOutput("system powered on", after: 1.0)
+                model.systemAsleep = false
+                model.reassertAfter(1.0)
             default: break
             }
         }, &powerNotifier)
@@ -198,7 +215,7 @@ final class AppModel: ObservableObject {
             guard let refcon, messageType == AppModel.kIOPMMessageClamshellStateChange else { return }
             let model = Unmanaged<AppModel>.fromOpaque(refcon).takeUnretainedValue()
             let closed = (UInt(bitPattern: messageArgument) & 1) != 0          // kClamshellStateBit
-            if closed { model.pauseOutput("lid closed") } else { model.resumeOutput("lid opened", after: 0.5) }
+            if closed { model.reassert(lidClosed: true) } else { model.reassertAfter(0.5) }
         }, refcon, &clamshellNotifier)
     }
 
@@ -207,11 +224,11 @@ final class AppModel: ObservableObject {
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
             self?.screensAsleep = true
-            self?.pauseOutput("display sleep")
+            self?.reassert()
         }
         nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.screensAsleep = false
-            self?.resumeOutput("display wake", after: 0.8)
+            self?.reassertAfter(0.8)
         }
     }
 
